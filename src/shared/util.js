@@ -112,6 +112,8 @@ const PermissionFlag = {
   PRINT_HIGH_QUALITY: 0x800,
 };
 
+const MIN_GPU_MESH_VERTICES = 49;
+
 const MeshFigureType = {
   TRIANGLES: 1,
   LATTICE: 2,
@@ -1345,6 +1347,7 @@ export {
   makeMap,
   makeObj,
   MeshFigureType,
+  MIN_GPU_MESH_VERTICES,
   normalizeUnicode,
   objectSize,
   OPS,

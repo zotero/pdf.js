@@ -145,7 +145,7 @@ class WorkerMessageHandler {
         throw new Error(buildMsg("Array", prop));
       }
     }
-    const workerHandlerName = docId + "_worker";
+    const workerHandlerName = MessageHandler.getDocumentWorkerName(docId);
     let handler = new MessageHandler(workerHandlerName, docId, port);
 
     function ensureNotTerminated() {

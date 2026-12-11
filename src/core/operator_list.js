@@ -651,6 +651,9 @@ class QueueOptimizer extends NullOptimizer {
 }
 
 class OperatorList {
+  // Nested lists propagate this dependency along with their fonts and images.
+  static MESH_GPU = Symbol("MESH_GPU");
+
   static CHUNK_SIZE = 1000;
 
   // Close to chunk size.
@@ -732,7 +735,9 @@ class OperatorList {
       return;
     }
     this.dependencies.add(dependency);
-    this.addOp(OPS.dependency, [dependency]);
+    if (dependency !== OperatorList.MESH_GPU) {
+      this.addOp(OPS.dependency, [dependency]);
+    }
   }
 
   addDependencies(dependencies) {
@@ -810,6 +815,7 @@ class OperatorList {
         fnArray: this.fnArray,
         argsArray: this.argsArray,
         lastChunk,
+        needsMeshGPU: this.dependencies.has(OperatorList.MESH_GPU),
         separateAnnots,
         length,
       },

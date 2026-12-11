@@ -74,15 +74,16 @@ class WebGPU {
   #preferredFormat = null;
 
   async #initGPU() {
-    if (!globalThis.navigator?.gpu) {
-      return false;
-    }
     try {
-      const adapter = await navigator.gpu.requestAdapter();
+      const gpu = globalThis.navigator?.gpu;
+      if (!gpu) {
+        return false;
+      }
+      const adapter = await gpu.requestAdapter();
       if (!adapter) {
         return false;
       }
-      this.#preferredFormat = navigator.gpu.getPreferredCanvasFormat();
+      this.#preferredFormat = gpu.getPreferredCanvasFormat();
       this.#device = await adapter.requestDevice();
       return true;
     } catch {

@@ -14,7 +14,13 @@
  */
 
 import { drawMeshWithGPU, isGPUReady, loadMeshShader } from "./webgpu.js";
-import { FormatError, info, unreachable, Util } from "../shared/util.js";
+import {
+  FormatError,
+  info,
+  MIN_GPU_MESH_VERTICES,
+  unreachable,
+  Util,
+} from "../shared/util.js";
 import { CanvasNestedDependencyTracker } from "./canvas_dependency_tracker.js";
 import { getCurrentTransform } from "./display_utils.js";
 
@@ -435,7 +441,7 @@ class MeshShadingPattern extends BaseShadingPattern {
     // faster. The texture has to move from the GPU to the main thread and it's
     // costly. So it's frequent to have a lot of mesh-based shading patterns
     // when rendering some 3D surfaces (see bug 2030745).
-    if (isGPUReady() && this._vertexCount > 48) {
+    if (isGPUReady() && this._vertexCount >= MIN_GPU_MESH_VERTICES) {
       tmpCanvas.context.drawImage(
         drawMeshWithGPU(
           this._posData,

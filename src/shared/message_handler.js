@@ -74,12 +74,22 @@ function wrapReason(ex) {
 }
 
 class MessageHandler {
+  // Raw Worker ports can outlive their PDFWorker wrapper.
+  static #nextExternalCallbackId = 1;
+
   #messageAC = new AbortController();
 
-  constructor(sourceName, targetName, comObj) {
+  #acceptLateReplies;
+
+  static getDocumentWorkerName(docId) {
+    return docId + "_worker";
+  }
+
+  constructor(sourceName, targetName, comObj, acceptLateReplies = false) {
     this.sourceName = sourceName;
     this.targetName = targetName;
     this.comObj = comObj;
+    this.#acceptLateReplies = acceptLateReplies;
     this.callbackId = 1;
     this.streamId = 1;
     this.streamSinks = Object.create(null);
@@ -104,6 +114,14 @@ class MessageHandler {
       const callbackId = data.callbackId;
       const capability = this.callbackCapabilities[callbackId];
       if (!capability) {
+        if (
+          this.#acceptLateReplies &&
+          callbackId > 0 &&
+          callbackId < MessageHandler.#nextExternalCallbackId
+        ) {
+          // A cancelled request or an earlier wrapper of the same raw port.
+          return;
+        }
         throw new Error(`Cannot resolve callback ${callbackId}`);
       }
       delete this.callbackCapabilities[callbackId];
@@ -193,10 +211,16 @@ class MessageHandler {
    * @param {string} actionName - Action to call.
    * @param {JSON} data - JSON data to send.
    * @param {Array} [transfers] - List of transfers/ArrayBuffers.
+   * @param {AbortSignal} [signal] - Stop waiting for a reply.
    * @returns {Promise} Promise to be resolved with response data.
    */
-  sendWithPromise(actionName, data, transfers) {
-    const callbackId = this.callbackId++;
+  sendWithPromise(actionName, data, transfers, signal) {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason);
+    }
+    const callbackId = this.#acceptLateReplies
+      ? MessageHandler.#nextExternalCallbackId++
+      : this.callbackId++;
     const capability = Promise.withResolvers();
     this.callbackCapabilities[callbackId] = capability;
     try {
@@ -211,9 +235,24 @@ class MessageHandler {
         transfers
       );
     } catch (ex) {
+      delete this.callbackCapabilities[callbackId];
       capability.reject(ex);
     }
-    return capability.promise;
+    if (!signal) {
+      return capability.promise;
+    }
+    const abort = () => {
+      delete this.callbackCapabilities[callbackId];
+      capability.reject(signal.reason);
+    };
+    if (signal.aborted) {
+      abort();
+    } else {
+      signal.addEventListener("abort", abort, { once: true });
+    }
+    return capability.promise.finally(() =>
+      signal.removeEventListener("abort", abort)
+    );
   }
 
   /**
@@ -529,9 +568,15 @@ class MessageHandler {
     delete this.streamControllers[streamId];
   }
 
-  destroy() {
+  destroy(reason = null) {
     this.#messageAC?.abort();
     this.#messageAC = null;
+    if (reason) {
+      for (const capability of Object.values(this.callbackCapabilities)) {
+        capability.reject(reason);
+      }
+      this.callbackCapabilities = Object.create(null);
+    }
   }
 }
 

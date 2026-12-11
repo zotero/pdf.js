@@ -29,6 +29,47 @@ import {
 import { PNG } from "pngjs";
 
 describe("PDF viewer", () => {
+  describe("WebGPU startup", () => {
+    it("renders a CPU-only mesh while the adapter request is pending", async () => {
+      const pages = await loadAndWait("issue17848.pdf", null, null, {
+        earlySetup: () => {
+          const adapter = Promise.withResolvers();
+          Object.defineProperty(navigator, "gpu", {
+            value: {
+              requestAdapter() {
+                window.adapterRequested = true;
+                return adapter.promise;
+              },
+            },
+          });
+          window.releaseAdapter = () => adapter.resolve(null);
+        },
+        eventBusSetup: eventBus => {
+          eventBus.on("pagerendered", ({ pageNumber, error }) => {
+            if (pageNumber === 1 && !error) {
+              window.firstPagePainted = true;
+            }
+          });
+        },
+      });
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          try {
+            await page.waitForFunction(() => window.firstPagePainted, {
+              timeout: 10000,
+            });
+            expect(await page.evaluate(() => window.adapterRequested))
+              .withContext(`In ${browserName}`)
+              .toBeTrue();
+          } finally {
+            await page.evaluate(() => window.releaseAdapter());
+            await page.close();
+          }
+        })
+      );
+    });
+  });
+
   describe("Zoom origin", () => {
     let pages;
 

@@ -86,6 +86,8 @@ import { TextLayer } from "./text_layer.js";
 import { XfaText } from "./xfa_text.js";
 
 const RENDERING_CANCELLED_TIMEOUT = 100; // ms
+// A caller-owned Worker may be terminated without notifying PDF.js.
+const EXTERNAL_PORT_DESTROY_TIMEOUT = 5000; // ms
 
 /**
  * @typedef { Int8Array | Uint8Array | Uint8ClampedArray |
@@ -323,9 +325,7 @@ function getDocument(src = {}) {
       : DOMBinaryDataFactory);
   const enableHWA = src.enableHWA === true;
   const enableWebGPU = src.enableWebGPU === true;
-  // Start GPU initialisation immediately so it runs in parallel with the
-  // worker bootstrap; the resolved boolean is forwarded to the worker.
-  const gpuPromise = enableWebGPU ? initGPU() : Promise.resolve(false);
+  const gpuPromise = enableWebGPU ? initGPU() : null;
   const useWasm = src.useWasm !== false;
   const pagesMapper = src.pagesMapper || new PagesMapper();
 
@@ -380,6 +380,10 @@ function getDocument(src = {}) {
     task._worker = worker;
   }
 
+  const externalPort = worker._isExternalPort
+    ? { controller: new AbortController(), pendingPort: null }
+    : null;
+  task._externalPort = externalPort;
   const docParams = {
     docId,
     apiVersion:
@@ -408,7 +412,6 @@ function getDocument(src = {}) {
       iccUrl,
       standardFontDataUrl,
       wasmUrl,
-      hasGPU: false, // Set below.
     },
   };
   const transportParams = {
@@ -416,14 +419,15 @@ function getDocument(src = {}) {
     pdfBug,
     styleElement,
     enableHWA,
+    gpuPromise,
     loadingParams: {
       disableAutoFetch,
       enableXfa,
     },
   };
 
-  Promise.all([worker.promise, gpuPromise])
-    .then(function ([, hasGPU]) {
+  worker.promise
+    .then(function () {
       if (task.destroyed) {
         throw new Error("Loading aborted");
       }
@@ -431,14 +435,7 @@ function getDocument(src = {}) {
         throw new Error("Worker was destroyed");
       }
 
-      docParams.evaluatorOptions.hasGPU = hasGPU;
-
-      const workerIdPromise = worker.messageHandler.sendWithPromise(
-        "GetDocRequest",
-        docParams,
-        data ? [data.buffer] : null
-      );
-
+      task._setupCapability = Promise.withResolvers();
       let networkStream;
       if (data) {
         // The entire PDF was provided, no `networkStream` necessary.
@@ -468,15 +465,27 @@ function getDocument(src = {}) {
         );
       }
 
+      if (externalPort) {
+        externalPort.pendingPort = worker.port;
+      }
+      const workerIdPromise = worker.messageHandler.sendWithPromise(
+        "GetDocRequest",
+        docParams,
+        data ? [data.buffer] : null,
+        externalPort?.controller.signal
+      );
+
       return workerIdPromise.then(workerId => {
-        if (task.destroyed) {
-          throw new Error("Loading aborted");
-        }
         if (worker.destroyed) {
           throw new Error("Worker was destroyed");
         }
 
-        const messageHandler = new MessageHandler(docId, workerId, worker.port);
+        const messageHandler = new MessageHandler(
+          docId,
+          workerId,
+          worker.port,
+          !!externalPort
+        );
         const transport = new WorkerTransport(
           messageHandler,
           task,
@@ -486,10 +495,23 @@ function getDocument(src = {}) {
           pagesMapper
         );
         task._transport = transport;
+
+        if (task.destroyed) {
+          // `destroy()` was called during the worker handshake; the orderly
+          // shutdown (including the "Terminate" message) will be issued
+          // through the transport once destroy resumes.
+          throw new Error("Loading aborted");
+        }
         messageHandler.send("Ready", null);
       });
     })
-    .catch(task._capability.reject);
+    .catch(task._capability.reject)
+    .finally(() => {
+      if (externalPort) {
+        externalPort.pendingPort = null;
+      }
+      task._setupCapability?.resolve();
+    });
 
   return task;
 }
@@ -514,6 +536,13 @@ class PDFDocumentLoadingTask {
    * @private
    */
   _capability = Promise.withResolvers();
+
+  /**
+   * Set after worker startup, when document setup begins. Resolves once the
+   * transport is installed or setup fails.
+   * @private
+   */
+  _setupCapability = null;
 
   /**
    * @private
@@ -568,17 +597,60 @@ class PDFDocumentLoadingTask {
    */
   async destroy() {
     this.destroyed = true;
+    // The setup chain rejects `_capability` with "Loading aborted" once the
+    // load-time chain unwinds (see `getDocument`). Claim that rejection
+    // here so it isn't reported as unhandled during the awaits below;
+    // callers awaiting `task.promise` still see it.
+    this._capability.promise.catch(() => {});
+
+    const externalPort = this._externalPort;
+    const timeout =
+      externalPort &&
+      setTimeout(() => {
+        // GetDocRequest and Terminate use the same FIFO port. A slow worker
+        // will therefore dispose of the document when it resumes.
+        if (externalPort.pendingPort) {
+          const handler = new MessageHandler(
+            this.docId,
+            MessageHandler.getDocumentWorkerName(this.docId),
+            externalPort.pendingPort
+          );
+          try {
+            handler.send("Terminate", null);
+          } catch {
+            // The port may already be closed.
+          } finally {
+            handler.destroy();
+          }
+        }
+        const reason = new Error("Loading aborted");
+        externalPort.controller.abort(reason);
+        this._capability.reject(reason);
+      }, EXTERNAL_PORT_DESTROY_TIMEOUT);
 
     try {
+      // `_pendingDestroy` must be set synchronously, before any `await`,
+      // so subsequent `PDFWorker.create()` calls on the shared `workerPort`
+      // observe it and throw (see issue 16777).
       if (this._worker?.port) {
         this._worker._pendingDestroy = true;
       }
+      if (this._setupCapability) {
+        // Wait for the document transport before sending Terminate.
+        await this._setupCapability.promise;
+      } else {
+        // The worker has no document to terminate yet.
+        this._capability.reject(new Error("Loading aborted"));
+      }
+
       await this._transport?.destroy();
     } catch (ex) {
       if (this._worker?.port) {
         delete this._worker._pendingDestroy;
       }
       throw ex;
+    } finally {
+      clearTimeout(timeout);
     }
     this._transport = null;
 
@@ -1918,15 +1990,36 @@ class PDFPageProxy {
     const intentState = this._intentStates.get(cacheKey);
     intentState.streamReader = reader;
 
+    // Operator-list consumers can inspect mesh data without a drawing device.
+    let gpuPromise =
+      renderingIntent & RenderingIntentFlag.OPLIST
+        ? null
+        : this._transport.gpuPromise;
     const pump = () => {
       reader.read().then(
-        ({ value, done }) => {
+        async ({ value, done }) => {
           if (done) {
             intentState.streamReader = null;
             return;
           }
           if (this._transport.destroyed) {
             return; // Ignore any pending requests if the worker was terminated.
+          }
+          if (gpuPromise && value.needsMeshGPU) {
+            // Aborting the stream must also release this chunk if the browser
+            // never settles its adapter or device request.
+            const ready = Promise.withResolvers();
+            intentState.resumeMesh = ready.resolve;
+            gpuPromise.then(ready.resolve);
+            await ready.promise;
+            intentState.resumeMesh = null;
+            gpuPromise = null;
+            if (
+              intentState.streamReader !== reader ||
+              this._transport.destroyed
+            ) {
+              return; // The render was cancelled while acquiring the device.
+            }
           }
           this._renderPageChunk(value, intentState);
           pump();
@@ -2009,6 +2102,7 @@ class PDFPageProxy {
         // Avoid "Uncaught promise" messages in the console.
       });
     intentState.streamReader = null;
+    intentState.resumeMesh?.();
 
     if (this._transport.destroyed) {
       return; // Ignore any pending requests if the worker was terminated.
@@ -2115,6 +2209,7 @@ class PDFWorker {
     this.name = name;
     this.destroyed = false;
     this.verbosity = verbosity;
+    this._isExternalPort = !!port;
 
     if (port) {
       if (PDFWorker.#workerPorts.has(port)) {
@@ -2170,7 +2265,7 @@ class PDFWorker {
 
   #initializeFromPort(port) {
     this.#port = port;
-    this.#messageHandler = new MessageHandler("main", "worker", port);
+    this.#messageHandler = new MessageHandler("main", "worker", port, true);
     this.#messageHandler.on("ready", () => {
       // Ignoring "ready" event -- MessageHandler should already be initialized
       // and ready to accept messages.
@@ -2326,7 +2421,8 @@ class PDFWorker {
     PDFWorker.#workerPorts.delete(this.#port);
     this.#port = null;
 
-    this.#messageHandler?.destroy();
+    // A pending GetDocRequest can no longer receive its reply.
+    this.#messageHandler?.destroy(new Error("Worker was destroyed"));
     this.#messageHandler = null;
   }
 
@@ -2424,6 +2520,7 @@ class WorkerTransport {
       styleElement: params.styleElement,
     });
     this.enableHWA = params.enableHWA;
+    this.gpuPromise = params.gpuPromise;
     this.loadingParams = params.loadingParams;
     this._params = params;
 
@@ -2586,8 +2683,24 @@ class WorkerTransport {
       this.annotationStorage.resetModified();
     }
     // We also need to wait for the worker to finish its long running tasks.
-    const terminated = this.messageHandler.sendWithPromise("Terminate", null);
-    waitOn.push(terminated);
+    const signal = this.loadingTask._externalPort?.controller.signal;
+    if (signal) {
+      const terminated = this.messageHandler.sendWithPromise(
+        "Terminate",
+        null,
+        null,
+        signal
+      );
+      waitOn.push(
+        terminated.catch(reason => {
+          if (!signal.aborted || reason !== signal.reason) {
+            throw reason;
+          }
+        })
+      );
+    } else {
+      waitOn.push(this.messageHandler.sendWithPromise("Terminate", null));
+    }
 
     Promise.all(waitOn).then(() => {
       this.commonObjs.clear();
@@ -2600,7 +2713,7 @@ class WorkerTransport {
         new AbortException("Worker was terminated.")
       );
 
-      this.messageHandler?.destroy();
+      this.messageHandler?.destroy(signal?.reason);
       this.messageHandler = null;
 
       this.destroyCapability.resolve();

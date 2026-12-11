@@ -674,6 +674,21 @@ describe("evaluator", function () {
       enqueue() {}
     }
 
+    it("propagates nested mesh readiness only to the affected chunk", function () {
+      const enqueue = jasmine.createSpy("enqueue");
+      const page = new OperatorList(null, { enqueue });
+      const pattern = new OperatorList();
+      pattern.addDependency(OperatorList.MESH_GPU);
+      page.addOpList(pattern);
+      page.flush();
+      page.flush(true);
+
+      expect(
+        enqueue.calls.allArgs().map(([chunk]) => chunk.needsMeshGPU)
+      ).toEqual([true, false]);
+      expect(page.totalLength).toEqual(0);
+    });
+
     it("should get correct total length after flushing", function () {
       const operatorList = new OperatorList(null, new StreamSinkMock());
       operatorList.addOp(OPS.save, null);

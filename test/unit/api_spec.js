@@ -55,6 +55,8 @@ import {
 import { AutoPrintRegExp } from "../../web/ui_utils.js";
 import { GlobalImageCache } from "../../src/core/image_utils.js";
 import { GlobalWorkerOptions } from "../../src/display/worker_options.js";
+import { LoopbackPort } from "../../src/display/api_utils.js";
+import { MessageHandler } from "../../src/shared/message_handler.js";
 import { Metadata } from "../../src/display/metadata.js";
 
 const WORKER_SRC = "../../build/generic/build/pdf.worker.mjs";
@@ -192,6 +194,32 @@ describe("api", function () {
       }
     });
 
+    it("finishes cancellation while worker startup is pending", async function () {
+      const worker = new PDFWorker();
+      await worker.promise;
+      const startup = Promise.withResolvers();
+      spyOnProperty(worker, "promise", "get").and.returnValue(startup.promise);
+      const request = spyOn(
+        worker.messageHandler,
+        "sendWithPromise"
+      ).and.callThrough();
+
+      const task = getDocument({ ...basicApiGetDocumentParams, worker });
+      const destroyed = task.destroy();
+      try {
+        await expectAsync(task.promise).already.toBeRejectedWithError(
+          "Loading aborted"
+        );
+        await expectAsync(destroyed).already.toBeResolved();
+      } finally {
+        startup.resolve();
+        await startup.promise;
+        await destroyed;
+        worker.destroy();
+      }
+      expect(request).not.toHaveBeenCalled();
+    });
+
     it("creates pdf doc from URL and aborts loading after worker initialized", async function () {
       const loadingTask = getDocument(basicApiGetDocumentParams);
       expect(loadingTask).toBeInstanceOf(PDFDocumentLoadingTask);
@@ -199,6 +227,142 @@ describe("api", function () {
       // 'Terminate' message to the worker before/after setting up pdfManager.
       await loadingTask._worker.promise.then(() => loadingTask.destroy());
       await loadingTask.promise.catch(() => {});
+    });
+
+    it("terminates the document when destroyed during the worker handshake", async function () {
+      const requestSent = Promise.withResolvers();
+      const { sendWithPromise } = MessageHandler.prototype;
+      const send = spyOn(MessageHandler.prototype, "sendWithPromise");
+      send.and.callFake(function (action, ...args) {
+        const reply = sendWithPromise.call(this, action, ...args);
+        if (action === "GetDocRequest") {
+          requestSent.resolve();
+        }
+        return reply;
+      });
+
+      const loadingTask = getDocument(basicApiGetDocumentParams);
+      await requestSent.promise;
+      await loadingTask.destroy();
+
+      expect(send).toHaveBeenCalledWith("Terminate", null);
+      await expectAsync(loadingTask.promise).already.toBeRejectedWithError(
+        "Loading aborted"
+      );
+    });
+
+    it("finishes cancellation if the supplied worker is destroyed during setup", async function () {
+      const worker = new PDFWorker();
+      await worker.promise;
+      const task = getDocument({ ...basicApiGetDocumentParams, worker });
+      // The initialized worker's setup callback posts GetDocRequest first.
+      await Promise.resolve();
+      const destroyed = task.destroy();
+      worker.destroy();
+
+      await expectAsync(task.promise).toBeRejectedWithError(
+        "Worker was destroyed"
+      );
+      await destroyed;
+    });
+
+    it("finishes destruction on a silent raw port and isolates a late handshake reply", async function () {
+      const port = new LoopbackPort();
+      const server = new MessageHandler("worker", "main", port);
+      const requested = Promise.withResolvers();
+      const reply = Promise.withResolvers();
+      const echo = Promise.withResolvers();
+      server.on("configure", () => {});
+      server.on("GetDocRequest", ({ docId }) => {
+        requested.resolve(docId);
+        return reply.promise;
+      });
+      server.on("Echo", () => echo.promise);
+      const post = spyOn(port, "postMessage").and.callThrough();
+      let worker = new PDFWorker({ port });
+      try {
+        const task = getDocument({ ...basicApiGetDocumentParams, worker });
+        const docId = await requested.promise;
+        jasmine.clock().install();
+        let destroyed;
+        try {
+          destroyed = task.destroy();
+          jasmine.clock().tick(60000);
+        } finally {
+          jasmine.clock().uninstall();
+        }
+        await new Promise(waitSome);
+        await expectAsync(destroyed).already.toBeResolved();
+        await expectAsync(task.promise).already.toBeRejectedWithError(
+          "Loading aborted"
+        );
+        expect(
+          post.calls
+            .allArgs()
+            .some(
+              ([msg]) =>
+                msg.action === "Terminate" &&
+                msg.targetName === docId + "_worker"
+            )
+        ).toBeTrue();
+
+        worker.destroy();
+        worker = new PDFWorker({ port });
+        const next = worker.messageHandler.sendWithPromise("Echo", null);
+        reply.resolve(docId + "_worker");
+        await new Promise(waitSome);
+        echo.resolve("current reply");
+        await expectAsync(next).toBeResolvedTo("current reply");
+      } finally {
+        worker.destroy();
+        server.destroy();
+        port.terminate();
+      }
+    });
+
+    it("finishes destruction if a raw port stops replying after Ready", async function () {
+      const port = new LoopbackPort();
+      const server = new MessageHandler("worker", "main", port);
+      const ready = Promise.withResolvers();
+      const terminating = Promise.withResolvers();
+      const reply = Promise.withResolvers();
+      let documentHandler;
+      server.on("configure", () => {});
+      server.on("GetDocRequest", ({ docId }) => {
+        const name = docId + "_worker";
+        documentHandler = new MessageHandler(name, docId, port);
+        documentHandler.on("Ready", ready.resolve);
+        documentHandler.on("Terminate", () => {
+          terminating.resolve();
+          return reply.promise;
+        });
+        return name;
+      });
+      const worker = new PDFWorker({ port });
+      try {
+        const task = getDocument({ ...basicApiGetDocumentParams, worker });
+        await ready.promise;
+        jasmine.clock().install();
+        let destroyed;
+        try {
+          destroyed = task.destroy();
+          await terminating.promise;
+          jasmine.clock().tick(60000);
+        } finally {
+          jasmine.clock().uninstall();
+        }
+        await new Promise(waitSome);
+        await expectAsync(destroyed).already.toBeResolved();
+        await expectAsync(task.promise).already.toBeRejectedWithError(
+          "Loading aborted"
+        );
+      } finally {
+        reply.resolve();
+        documentHandler?.destroy();
+        worker.destroy();
+        server.destroy();
+        port.terminate();
+      }
     });
 
     it("creates pdf doc from TypedArray", async function () {

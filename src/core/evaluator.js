@@ -23,6 +23,7 @@ import {
   FormatError,
   info,
   isArrayEqual,
+  MIN_GPU_MESH_VERTICES,
   normalizeUnicode,
   OPS,
   shadow,
@@ -1541,6 +1542,7 @@ class PartialEvaluator {
   }
 
   parseShading({
+    operatorList,
     shading,
     resources,
     localColorSpaceCache,
@@ -1564,6 +1566,9 @@ class PartialEvaluator {
         localColorSpaceCache
       );
       patternIR = shadingFill.getIR();
+      if (patternIR[0] === "Mesh" && patternIR[4] >= MIN_GPU_MESH_VERTICES) {
+        operatorList.addDependency(OperatorList.MESH_GPU);
+      }
     } catch (reason) {
       if (reason instanceof AbortException) {
         return null;
@@ -1649,6 +1654,7 @@ class PartialEvaluator {
         } else if (typeNum === PatternType.SHADING) {
           const shading = dict.get("Shading");
           const objId = this.parseShading({
+            operatorList,
             shading,
             resources,
             localColorSpaceCache,
@@ -2201,6 +2207,7 @@ class PartialEvaluator {
               throw reason;
             }
             const patternId = self.parseShading({
+              operatorList,
               shading,
               resources,
               localColorSpaceCache,

@@ -969,15 +969,31 @@ class WorkerMessageHandler {
       }
     });
 
-    handler.on("GetPageData", async function (data) {
-      const task = new WorkerTask("GetPageData: " + data.pageIndex);
+    handler.on("GetLegacyLinks", async function () {
+      const task = new WorkerTask("GetLegacyLinks");
       startWorkerTask(task);
       try {
-        return await pdfManager.pdfDocument.module.getPageData(data);
+        return await pdfManager.pdfDocument.module.getLegacyLinks(task);
       } finally {
         finishWorkerTask(task);
       }
     });
+
+    function registerPageData(name, load) {
+      handler.on(name, async data => {
+        const task = new WorkerTask(name + ": " + data.pageIndex);
+        startWorkerTask(task);
+        try {
+          return await load(pdfManager.pdfDocument.module, data, task);
+        } finally {
+          finishWorkerTask(task);
+        }
+      });
+    }
+    registerPageData("GetPageData", (mod, data, task) => mod.getPageData(data, task));
+    registerPageData("GetPageDataWithLinks", (mod, data, task) =>
+      mod.getPageDataWithLinks(data, task)
+    );
 
     handler.on("GetStructTree", function (data) {
       return pdfManager

@@ -1,3 +1,5 @@
+import { scanLegacyDocument } from './legacy/scan.js';
+import { getParsedOverlays } from './legacy/link/parsed-overlays.js';
 import { getStructuredChars } from './structure.js';
 
 function rectsIntersect(rect1, rect2) {
@@ -37,13 +39,14 @@ export class Module {
     this._pdfDocument = pdfDocument;
   }
 
-  _structuredCharsProvider = async (pageIndex, priority) => {
+  _structuredCharsProvider = async (pageIndex, priority, task) => {
     if (!priority) {
       await new Promise(resolve => setTimeout(resolve));
     }
 
+    task?.ensureNotTerminated();
     let page = await this._pdfDocument.getPage(pageIndex);
-    let task = {
+    task ??= {
       name: "dummy-task",
       ensureNotTerminated() {
         return true;
@@ -122,13 +125,28 @@ export class Module {
     return { pageLabels: await this.getPageLabels(), pages: {} };
   }
 
-  async getPageData({ pageIndex }) {
-    let page = await this._pdfDocument.getPage(pageIndex);
-    let chars = await this._structuredCharsProvider(pageIndex, true);
+  getLegacyLinks(task) {
+    return scanLegacyDocument(
+      this._pdfDocument,
+      index => this._structuredCharsProvider(index, false, task),
+      task
+    );
+  }
 
-    return {
-      chars,
-      viewBox: page.view,
-    };
+  async getPageData({ pageIndex }, task) {
+    let page = await this._pdfDocument.getPage(pageIndex);
+    let chars = await this._structuredCharsProvider(pageIndex, true, task);
+    return { chars, viewBox: page.view };
+  }
+
+  async getPageDataWithLinks(data, task) {
+    const page = await this.getPageData(data, task);
+    try {
+      page.parsedLinks = getParsedOverlays(page.chars);
+    } catch (error) {
+      console.warn("Failed to parse PDF links", error);
+      page.parsedLinks = [];
+    }
+    return page;
   }
 }

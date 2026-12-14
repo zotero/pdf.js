@@ -970,6 +970,16 @@ class PDFDocumentProxy {
     return this._transport.getOutline();
   }
 
+  getLegacyLinks() {
+    return this._legacyLinks ??= this._transport.messageHandler.sendWithPromise(
+      "GetLegacyLinks", null
+    );
+  }
+
+  getPageDataWithLinks(data) {
+    return this._transport.messageHandler.sendWithPromise("GetPageDataWithLinks", data);
+  }
+
   getPageData(data) {
     return this._transport.messageHandler.sendWithPromise("GetPageData", data);
   }

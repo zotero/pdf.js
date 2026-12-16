@@ -51,6 +51,7 @@ import {
   isNumberArray,
   lookupMatrix,
   lookupNormalRect,
+  MissingDataException,
 } from "./core_utils.js";
 import {
   getEncoding,
@@ -252,6 +253,87 @@ class TimeSlotManager {
     this.endTime = Date.now() + TimeSlotManager.TIME_SLOT_DURATION_MS;
     this.checked = 0;
   }
+}
+
+// Fonts that aren't embedded are defined entirely by their dictionaries, so
+// two such fonts with identical dictionaries can share one translated font,
+// even when each has its own FontDescriptor object (as in some CNKI files,
+// which contain thousands of copies of the same CID font). The aliases are
+// kept per document, keyed by the document's font cache.
+const nonEmbeddedFontAliasesCache = new WeakMap();
+
+/**
+ * Hash the contents of a non-embedded font's dictionaries, following
+ * references, so that copies of the same font in separate objects get the same
+ * hash. Streams are hashed by reference, except the ToUnicode stream, whose
+ * contents are already part of the `preEvaluateFont` hash.
+ * Returns an empty string if the font is embedded or otherwise not suitable.
+ */
+function getNonEmbeddedFontHash(xref, { baseDict, dict, descriptor, type }) {
+  if (
+    type === "Type3" ||
+    !(descriptor instanceof Dict) ||
+    descriptor.has("FontFile") ||
+    descriptor.has("FontFile2") ||
+    descriptor.has("FontFile3")
+  ) {
+    return "";
+  }
+  const toUnicodeOwner = dict.has("ToUnicode") ? dict : baseDict;
+  const hash = new MurmurHash3_64();
+  const visited = new RefSet();
+
+  const update = (value, owner = null, key = null) => {
+    if (value instanceof Ref) {
+      if (visited.has(value)) {
+        hash.update(`R${value}`);
+        return;
+      }
+      const obj = xref.fetch(value);
+      if (obj instanceof BaseStream) {
+        hash.update(
+          owner === toUnicodeOwner && key === "ToUnicode" ? "S" : `S${value}`
+        );
+        return;
+      }
+      visited.put(value);
+      update(obj, owner, key);
+      return;
+    }
+    if (value instanceof Dict) {
+      hash.update("<<");
+      const keys = [...value.getKeys()].sort();
+      for (const k of keys) {
+        hash.update(`/${k}`);
+        update(value.getRaw(k), value, k);
+      }
+      hash.update(">>");
+    } else if (Array.isArray(value)) {
+      hash.update("[");
+      for (const entry of value) {
+        update(entry);
+        hash.update(",");
+      }
+      hash.update("]");
+    } else if (value instanceof Name) {
+      hash.update(`/${value.name}`);
+    } else if (value instanceof BaseStream) {
+      // Inline streams aren't valid here; don't share the font.
+      throw new FormatError("Unexpected stream in font dictionary.");
+    } else {
+      hash.update(`${typeof value}:${value}`);
+    }
+  };
+
+  try {
+    update(baseDict);
+  } catch (ex) {
+    if (ex instanceof MissingDataException) {
+      throw ex;
+    }
+    return "";
+  }
+  return hash.hexdigest();
 }
 
 class PartialEvaluator {
@@ -1324,13 +1406,28 @@ class PartialEvaluator {
       warn(`loadFont - preEvaluateFont failed: "${reason}".`);
       return errorFont();
     }
-    const { descriptor, hash } = preEvaluatedFont;
+    const { descriptor } = preEvaluatedFont;
+    let { hash } = preEvaluatedFont;
 
     const fontRefIsRef = fontRef instanceof Ref;
     let fontID;
 
     if (hash && descriptor instanceof Dict) {
-      const fontAliases = (descriptor.fontAliases ||= Object.create(null));
+      let fontAliases;
+      const nonEmbeddedHash =
+        fontRefIsRef && !cssFontInfo && this.fontCache
+          ? getNonEmbeddedFontHash(this.xref, preEvaluatedFont)
+          : "";
+      if (nonEmbeddedHash) {
+        fontAliases = nonEmbeddedFontAliasesCache.get(this.fontCache);
+        if (!fontAliases) {
+          fontAliases = Object.create(null);
+          nonEmbeddedFontAliasesCache.set(this.fontCache, fontAliases);
+        }
+        hash += nonEmbeddedHash;
+      } else {
+        fontAliases = descriptor.fontAliases ||= Object.create(null);
+      }
 
       if (fontAliases[hash]) {
         const aliasFontRef = fontAliases[hash].aliasRef;

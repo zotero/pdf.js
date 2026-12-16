@@ -3889,6 +3889,35 @@ page 1 / 3`);
       await loadingTask.destroy();
     });
 
+    it("gets text content, sharing identical non-embedded fonts", async function () {
+      // Four non-embedded CID fonts, each with its own font, descendant font
+      // and font descriptor objects. The first three are identical and should
+      // share one translated font; the fourth has a different /DW.
+      const loadingTask = getDocument(
+        buildGetDocumentParams("nonembedded_cid_font_copies.pdf", {
+          cMapUrl: CMAP_URL,
+        })
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items: allItems, styles } = await pdfPage.getTextContent();
+      const items = allItems.filter(item => item.str !== " ");
+
+      expect(items.map(item => item.str)).toEqual([
+        "\u3042",
+        "\u3044",
+        "\u3046",
+        "\u3048",
+      ]);
+      const fontNames = items.map(item => item.fontName);
+      expect(fontNames[1]).toEqual(fontNames[0]);
+      expect(fontNames[2]).toEqual(fontNames[0]);
+      expect(fontNames[3]).not.toEqual(fontNames[0]);
+      expect(Object.keys(styles).length).toEqual(2);
+
+      await loadingTask.destroy();
+    });
+
     it("gets text content, with no extra spaces (issue 13226)", async function () {
       const loadingTask = getDocument(buildGetDocumentParams("issue13226.pdf"));
       const pdfDoc = await loadingTask.promise;
